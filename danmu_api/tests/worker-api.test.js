@@ -11,7 +11,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { parseLocalDanmu } from '../utils/local-danmu-parser.js';
-import { handleRequest, netlifyHandler, vercelHandler } from '../worker.js';
+import worker, { handleRequest, handleRequestWithTrace, netlifyHandler, vercelHandler } from '../worker.js';
+import AIClient from '../utils/ai-util.js';
+import { getTraceRecords } from '../utils/pipeline-trace.js';
 import { MockRequest, parseResponse, readRequestBody, urlPrefix, withMockFetch } from './helpers/context.js';
 import { localDanmuEncodings, localDanmuExpected, localDanmuJson } from './helpers/local-danmu.js';
 import { matchAnime, searchAnime } from '../apis/dandan-api.js';
@@ -31,6 +33,7 @@ import {
   parseRemoteTitleMappings,
   refreshRemoteTitleMappingNow,
 } from '../utils/remote-title-mapping-util.js';
+import { resetRemoteAutoMatchMappingForTests } from '../utils/auto-match-mapping-url-util.js';
 
 test('GET / should return welcome message', async () => {
     const req = new MockRequest(urlPrefix, { method: 'GET' });
@@ -39,6 +42,54 @@ test('GET / should return welcome message', async () => {
 
     assert.equal(res.status, 200);
   });
+
+test('ASS endpoints render cached data with current env settings and preserve segment lists', async context => {
+  resetSearchState();
+  context.after(resetSearchState);
+  let fetches = 0;
+  context.mock.method(IqiyiSource.prototype, 'getComments', async (url, platform, segmentFlag) => {
+    if (segmentFlag) return { type: 'qiyi', segmentList: [{ type: 'qiyi', segment_start: 0, segment_end: 60, url: 'https://example.test/ass-segment' }] };
+    fetches += 1;
+    return [{ p: '10,1,16711680,iqiyi', m: 'ASS 接口' }];
+  });
+  context.mock.method(IqiyiSource.prototype, 'getSegmentComments', async () => [{ p: '12,5,16777215,iqiyi', m: 'ASS 分片' }]);
+  addAnime({
+    animeId: 5031000, bangumiId: 'ass-test', animeTitle: 'ASS 测试', source: 'iqiyi',
+    links: [{ title: '【qiyi】 第1集', url: 'https://www.iqiyi.com/v_ass_test.html' }],
+  });
+  const episodeId = Globals.animes.find(anime => anime.animeId === 5031000).links[0].id;
+  const endpoint = '/api/v2/comment/' + episodeId;
+  const env = { LOG_LEVEL: 'error', RATE_LIMIT_MAX_REQUESTS: '0', COMMENT_CACHE_MIN_COUNT: '0' };
+  const request = (path, extra = {}, options = {}) => handleRequest(new MockRequest(urlPrefix + path, options), { ...env, ...extra }, undefined, 'ass-test');
+  const json = await request(endpoint + '?format=json');
+  assert.equal((await json.json()).comments.length, 1);
+  for (const [name, size] of [['First Font', '32'], ['Second Font', '48']]) {
+    const response = await request(endpoint + '?format=ass', { ASS_FONT_NAME: name, ASS_FONT_SIZE: size });
+    assert.equal(response.headers.get('content-type'), 'text/x-ssa; charset=utf-8');
+    assert.equal(response.headers.get('content-disposition'), null);
+    assert.ok((await response.text()).includes(`Style: Default,${name},${size},`));
+  }
+  const styled = await request(endpoint + '?format=ass', {
+    ASS_FONT_NAME: 'Styled Font', ASS_FONT_SIZE: '40', ASS_BOLD: 'true',
+    ASS_RESOLUTION: '720p', ASS_OUTLINE: '4', ASS_LINE_GAP: '6', ASS_SIDE_MARGIN: '8',
+  });
+  const styledText = await styled.text();
+  assert.match(styledText, /PlayResX: 1280\nPlayResY: 720/);
+  assert.match(styledText, /Style: Default,Styled Font,27,/);
+  assert.match(styledText, /,1,0,0,0,100,100,0,0,1,2.667,0,7,0,0,0,0$/m);
+  assert.equal(fetches, 1);
+  const fromUrl = await request('/api/v2/comment?url=https://www.iqiyi.com/v_ass_test.html', { DANMU_OUTPUT_FORMAT: 'ass' });
+  assert.match(fromUrl.headers.get('content-type'), /text\/x-ssa/);
+  assert.match(await fromUrl.text(), /ASS 接口/);
+  Globals.commentCache = new Map();
+  const segments = await request(endpoint + '?format=ass&segmentflag=true');
+  assert.equal(segments.headers.get('content-type'), 'application/json');
+  const segment = (await segments.json()).comments.segmentList[0];
+  const segmentResponse = await request('/api/v2/segmentcomment?format=ass', {}, { method: 'POST', body: segment });
+  assert.match(segmentResponse.headers.get('content-type'), /text\/x-ssa/);
+  assert.match(await segmentResponse.text(), /ASS 分片/);
+});
+
 for (const [encoding, encode] of localDanmuEncodings) {
   test(`multipart upload preserves and parses ${encoding} across byte boundaries`, async () => {
     const fileBytes = encode(localDanmuJson);
@@ -59,7 +110,7 @@ for (const [encoding, encode] of localDanmuEncodings) {
     const file = form.get('file');
     const uploadedBytes = Buffer.from(await file.arrayBuffer());
     assert.deepEqual(uploadedBytes, fileBytes);
-    assert.deepEqual(parseLocalDanmu(uploadedBytes, file.name), localDanmuExpected);
+    assert.deepEqual(await parseLocalDanmu(uploadedBytes, file.name), localDanmuExpected);
   });
 }
 test('ordinary JSON request bodies retain multibyte characters across chunks', async () => {
@@ -272,6 +323,118 @@ test('GET /api/v2/comment/:id applies rule offset to videoDuration', async () =>
     Globals.commentCache = new Map();
     Globals.requestHistory = new Map();
     Globals.logBuffer.length = 0;
+  }
+});
+
+test('GET /api/v2/comment/:id applies a newly configured offset after the old cache is warm', async () => {
+  Globals.init({});
+  Globals.animes = [];
+  Globals.episodeIds = [];
+  Globals.episodeNum = 10001;
+  Globals.commentCache = new Map();
+  Globals.requestHistory = new Map();
+  Globals.logBuffer.length = 0;
+
+  const baseEnv = { LOG_LEVEL: 'info', RATE_LIMIT_MAX_REQUESTS: '0' };
+  const originalIqiyiGetComments = IqiyiSource.prototype.getComments;
+  let commentFetches = 0;
+  IqiyiSource.prototype.getComments = async function() {
+    commentFetches += 1;
+    return Array.from({ length: 120 }, () => ({ p: '10.00,1,16777215,iqiyi', m: '重器弹幕' }));
+  };
+
+  try {
+    addAnime({
+      animeId: 5030998, bangumiId: 'iqiyi-heavy', animeTitle: '重器(2024)【电视剧】from iqiyi',
+      type: 'tvseries', typeDescription: 'TV', source: 'iqiyi',
+      links: [{ title: '【qiyi】 第1集', url: 'https://www.iqiyi.com/v_heavy.html' }],
+    });
+    const episode = Globals.animes.find(anime => anime.animeId === 5030998).links[0];
+    const request = () => new MockRequest(
+      urlPrefix + '/api/v2/comment/' + episode.id + '?format=json',
+      { method: 'GET' }
+    );
+
+    const plain = await parseResponse(await handleRequest(request(), baseEnv, undefined, 'offset-cache-test'));
+    assert.equal(plain.comments[0].p.split(',')[0], '10.00');
+    assert.equal(commentFetches, 1);
+
+    Globals.logBuffer.length = 0;
+    const offsetEnv = { ...baseEnv, DANMU_OFFSET: '重器@iqiyi:33' };
+    const offset = await parseResponse(await handleRequest(request(), offsetEnv, undefined, 'offset-cache-test'));
+    assert.equal(offset.comments[0].p.split(',')[0], '43.00');
+    assert.equal(commentFetches, 2, 'offset 变化后必须重新拉取，不能复用旧缓存');
+    assert.ok(Globals.logBuffer.some(entry => entry.message === '[system] [offset] 重器 命中偏移规则: 重器@iqiyi:33'));
+
+    const cached = await parseResponse(await handleRequest(request(), offsetEnv, undefined, 'offset-cache-test'));
+    assert.equal(cached.comments[0].p.split(',')[0], '43.00');
+    assert.equal(commentFetches, 2, '相同 offset 配置应继续命中缓存');
+
+    const changed = await parseResponse(await handleRequest(request(), {
+      ...baseEnv,
+      DANMU_OFFSET: '重器@iqiyi:44',
+    }, undefined, 'offset-cache-test'));
+    assert.equal(changed.comments[0].p.split(',')[0], '54.00');
+    assert.equal(commentFetches, 3, '修改 offset 后应使用新的缓存键重新拉取');
+  } finally {
+    IqiyiSource.prototype.getComments = originalIqiyiGetComments;
+    Globals.init({});
+    Globals.animes = [];
+    Globals.episodeIds = [];
+    Globals.episodeNum = 10001;
+    Globals.commentCache = new Map();
+    Globals.requestHistory = new Map();
+    Globals.logBuffer.length = 0;
+  }
+});
+
+test('GET /api/v2/comment/:id treats an offset-signature cache hit as a cache hit for rate limiting', async () => {
+  Globals.init({});
+  Globals.animes = [];
+  Globals.episodeIds = [];
+  Globals.episodeNum = 10001;
+  Globals.commentCache = new Map();
+  Globals.requestHistory = new Map();
+
+  const env = {
+    LOG_LEVEL: 'error',
+    RATE_LIMIT_MAX_REQUESTS: '1',
+    DANMU_OFFSET: '重器@iqiyi:33',
+  };
+  const originalIqiyiGetComments = IqiyiSource.prototype.getComments;
+  let commentFetches = 0;
+  IqiyiSource.prototype.getComments = async function() {
+    commentFetches += 1;
+    return Array.from({ length: 120 }, () => ({ p: '10.00,1,16777215,iqiyi', m: '重器弹幕' }));
+  };
+
+  try {
+    addAnime({
+      animeId: 5030999, bangumiId: 'iqiyi-heavy-rate', animeTitle: '重器(2024)【电视剧】from iqiyi',
+      type: 'tvseries', typeDescription: 'TV', source: 'iqiyi',
+      links: [{ title: '【qiyi】 第1集', url: 'https://www.iqiyi.com/v_heavy_rate.html' }],
+    });
+    const episode = Globals.animes.find(anime => anime.animeId === 5030999).links[0];
+    const request = () => new MockRequest(
+      urlPrefix + '/api/v2/comment/' + episode.id + '?format=json',
+      { method: 'GET' }
+    );
+
+    const first = await handleRequest(request(), env, undefined, 'offset-rate-test');
+    assert.equal(first.status, 200);
+    assert.equal(commentFetches, 1);
+
+    const second = await handleRequest(request(), env, undefined, 'offset-rate-test');
+    assert.equal(second.status, 200, '同一偏移配置的缓存命中不应再触发限流');
+    assert.equal(commentFetches, 1);
+  } finally {
+    IqiyiSource.prototype.getComments = originalIqiyiGetComments;
+    Globals.init({});
+    Globals.animes = [];
+    Globals.episodeIds = [];
+    Globals.episodeNum = 10001;
+    Globals.commentCache = new Map();
+    Globals.requestHistory = new Map();
   }
 });
 
@@ -672,6 +835,152 @@ test('GET /api/v2/search/episodes should ignore polluted global detail cache sta
   } finally {
     delete Globals.requestAnimeDetailsMap;
   }
+});
+
+test('GET /api/v2/search/episodes should match by the episode number in the title after filtering removes episodes', async () => {
+  resetSearchState();
+
+  const anime = {
+    animeId: 700101,
+    bangumiId: "700101",
+    animeTitle: "集号口径测试(2024)【动漫】from iqiyi",
+    type: "动漫",
+    typeDescription: "动漫",
+    imageUrl: "https://example.com/numbered.jpg",
+    startDate: "2024-01-01T00:00:00.000Z",
+    episodeCount: 3,
+    rating: 0,
+    isFavorited: true,
+    source: "iqiyi",
+    links: [
+      { id: 730001, url: "https://www.iqiyi.com/v_case_1.html", title: "【qiyi】 第1集" },
+      { id: 730002, url: "https://www.iqiyi.com/v_case_2.html", title: "【qiyi】 第2集 预告" },
+      { id: 730003, url: "https://www.iqiyi.com/v_case_3.html", title: "【qiyi】 第3集" }
+    ]
+  };
+
+  const keyword = "集号口径测试";
+  Globals.searchCache.set(keyword, {
+    results: [createSearchResult(anime)],
+    details: [anime],
+    timestamp: Date.now()
+  });
+
+  const req = new MockRequest(urlPrefix + "/api/v2/search/episodes?anime=" + encodeURIComponent(keyword) + "&episode=3", { method: "GET" });
+  const body = await parseResponse(await handleRequest(req, { ENABLE_ANIME_EPISODE_FILTER: 'true' }));
+
+  assert.strictEqual(body.animes.length, 1);
+  assert.strictEqual(body.animes[0].episodes.length, 1);
+  assert.strictEqual(body.animes[0].episodes[0].episodeTitle, "【qiyi】 第3集", "过滤删除第2集后仍按集标题集号定位第3集");
+});
+
+test('GET /api/v2/search/episodes should fall back to list order when titles carry no episode number', async () => {
+  resetSearchState();
+
+  const anime = {
+    animeId: 700102,
+    bangumiId: "700102",
+    animeTitle: "无集号标题测试(2024)【动漫】from renren",
+    type: "动漫",
+    typeDescription: "动漫",
+    imageUrl: "https://example.com/unnumbered.jpg",
+    startDate: "2024-01-01T00:00:00.000Z",
+    episodeCount: 3,
+    rating: 0,
+    isFavorited: true,
+    source: "renren",
+    links: [
+      { id: 731001, url: "renren://case-a-1", title: "【renren】 初遇" },
+      { id: 731002, url: "renren://case-a-2", title: "【renren】 重逢" },
+      { id: 731003, url: "renren://case-a-3", title: "【renren】 告别" }
+    ]
+  };
+
+  const keyword = "无集号标题测试";
+  Globals.searchCache.set(keyword, {
+    results: [createSearchResult(anime)],
+    details: [anime],
+    timestamp: Date.now()
+  });
+
+  const req = new MockRequest(urlPrefix + "/api/v2/search/episodes?anime=" + encodeURIComponent(keyword) + "&episode=2", { method: "GET" });
+  const body = await parseResponse(await handleRequest(req));
+
+  assert.strictEqual(body.animes[0].episodes.length, 1);
+  assert.strictEqual(body.animes[0].episodes[0].episodeTitle, "【renren】 重逢", "标题无集号时退回列表第2项");
+});
+
+test('GET /api/v2/search/episodes should fall back to list order when several titles share an episode number', async () => {
+  resetSearchState();
+
+  const anime = {
+    animeId: 700103,
+    bangumiId: "700103",
+    animeTitle: "同号多条测试(2024)【综艺】from iqiyi",
+    type: "综艺",
+    typeDescription: "综艺",
+    imageUrl: "https://example.com/duplicate.jpg",
+    startDate: "2024-01-01T00:00:00.000Z",
+    episodeCount: 4,
+    rating: 0,
+    isFavorited: true,
+    source: "iqiyi",
+    links: [
+      { id: 732001, url: "https://www.iqiyi.com/v_dup_1.html", title: "【qiyi】 第1集" },
+      { id: 732002, url: "https://www.iqiyi.com/v_dup_2.html", title: "【qiyi】 第2集" },
+      { id: 732003, url: "https://www.iqiyi.com/v_dup_3a.html", title: "【qiyi】 第3集 正片" },
+      { id: 732004, url: "https://www.iqiyi.com/v_dup_3b.html", title: "【qiyi】 第3集 彩蛋版" }
+    ]
+  };
+
+  const keyword = "同号多条测试";
+  Globals.searchCache.set(keyword, {
+    results: [createSearchResult(anime)],
+    details: [anime],
+    timestamp: Date.now()
+  });
+
+  const req = new MockRequest(urlPrefix + "/api/v2/search/episodes?anime=" + encodeURIComponent(keyword) + "&episode=3", { method: "GET" });
+  const body = await parseResponse(await handleRequest(req));
+
+  assert.strictEqual(body.animes[0].episodes.length, 1, "同号多条时不返回整个同号集合");
+  assert.strictEqual(body.animes[0].episodes[0].episodeTitle, "【qiyi】 第3集 正片", "回退为列表第3项");
+});
+
+test('GET /api/v2/search/episodes should fall back to list order when titles carry only episode labels', async () => {
+  resetSearchState();
+
+  const anime = {
+    animeId: 700104,
+    bangumiId: "700104",
+    animeTitle: "综艺期号测试(2024)【综艺】from iqiyi",
+    type: "综艺",
+    typeDescription: "综艺",
+    imageUrl: "https://example.com/variety.jpg",
+    startDate: "2024-01-01T00:00:00.000Z",
+    episodeCount: 3,
+    rating: 0,
+    isFavorited: true,
+    source: "iqiyi",
+    links: [
+      { id: 733001, url: "https://www.iqiyi.com/v_var_1.html", title: "【qiyi】 第1期上" },
+      { id: 733002, url: "https://www.iqiyi.com/v_var_2.html", title: "【qiyi】 第1期下" },
+      { id: 733003, url: "https://www.iqiyi.com/v_var_3.html", title: "【qiyi】 第2期" }
+    ]
+  };
+
+  const keyword = "综艺期号测试";
+  Globals.searchCache.set(keyword, {
+    results: [createSearchResult(anime)],
+    details: [anime],
+    timestamp: Date.now()
+  });
+
+  const req = new MockRequest(urlPrefix + "/api/v2/search/episodes?anime=" + encodeURIComponent(keyword) + "&episode=2", { method: "GET" });
+  const body = await parseResponse(await handleRequest(req));
+
+  assert.strictEqual(body.animes[0].episodes.length, 1);
+  assert.strictEqual(body.animes[0].episodes[0].episodeTitle, "【qiyi】 第1期下", "期号无法提取集号时回退为列表第2项");
 });
 
 test('POST /api/v2/match should ignore polluted global anime details and use current search snapshot', async () => {
@@ -1086,7 +1395,7 @@ test('worker 收藏列表是公开只读接口，不要求 token', async () => {
   assert.strictEqual(json.favoriteSupported, false, '云平台未配置 Redis 时明确标记收藏不可用');
 });
 
-test('worker IP 黑名单：精确与正则规则命中即 403，未命中放行', async () => {
+test('worker IP 黑名单：精确、正则与 IPv4/IPv6 CIDR 规则命中即 403，未命中放行', async () => {
   const exact = await callWorker('http://localhost/api/config', { env: { IP_BLACKLIST: '203.0.113.9' }, ip: '203.0.113.9' });
   assert.strictEqual(exact.status, 403);
   assert.strictEqual(exact.json.errorMessage, 'Forbidden');
@@ -1099,6 +1408,9 @@ test('worker IP 黑名单：精确与正则规则命中即 403，未命中放行
 
   const cidrHit = await callWorker('http://localhost/api/config', { env: { IP_BLACKLIST: '192.168.0.0/16' }, ip: '192.168.5.5' });
   assert.strictEqual(cidrHit.status, 403, '支持 CIDR 规则');
+
+  const cidrV6Hit = await callWorker('http://localhost/api/config', { env: { IP_BLACKLIST: 'fe80::/10' }, ip: 'fe80::1%eth0' });
+  assert.strictEqual(cidrV6Hit.status, 403, 'IPv6 CIDR 应兼容带 zone-id 的地址');
 });
 
 test('worker 限流：窗口内已达上限返回 429 且不再记录新请求', async () => {
@@ -1183,6 +1495,7 @@ const ADMIN_ONLY_PROBES = [
   ['/api/ai/verify', 'POST'],
   ['/api/nipaplay/verify', 'POST'],
   ['/api/title-mapping/refresh', 'POST'],
+  ['/api/auto-match-mapping/refresh', 'POST'],
 ];
 
 test('worker 默认 TOKEN 下管理接口无 token 一律 401（默认 token 不是凭据）', async () => {
@@ -1246,6 +1559,40 @@ test('worker 自定义 TOKEN 下管理接口只接受 ADMIN_TOKEN', async () => 
   });
   assert.strictEqual(adminToken.status, 400, 'ADMIN_TOKEN 应通过闸门并落到处理器参数校验');
   assert.strictEqual(adminToken.json.message, '缺少环境变量名称');
+});
+
+test('worker env 接口拒绝含换行或等号等非法字符的环境变量名', async () => {
+  const env = { TOKEN: '87654321', ADMIN_TOKEN: 'admin-tok' };
+  const cases = [
+    ['INJECTED\nHACKED=1', '换行注入'],
+    ['A=B', '等号'],
+    ['A B', '空格'],
+    ['1ABC', '数字开头'],
+    ['A-B', '连字符'],
+  ];
+  for (const [key, label] of cases) {
+    const res = await callWorker('http://localhost/admin-tok/api/env/set', {
+      method: 'POST', env, headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key, value: 'x' }),
+    });
+    assert.strictEqual(res.status, 400, `${label} 应被拒绝`);
+    assert.match(res.json.message, /环境变量名称/, `${label} 应返回名称格式提示`);
+  }
+
+  const legal = await callWorker('http://localhost/admin-tok/api/env/set', {
+    method: 'POST', env, headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ key: 'MY_CUSTOM_KEY', value: 'x' }),
+  });
+  assert.notStrictEqual(legal.status, 400, '合法名称不应被名称校验拦截');
+});
+
+test('worker local-danmu 路径含非法 percent 编码时按资源不存在返回', async () => {
+  // 路径解码失败不应抛 500，按未匹配的资源键返回未找到
+  const env = { TOKEN: 'local-user-token', ADMIN_TOKEN: 'local-admin-token' };
+  const res = await callWorker('http://localhost/local-user-token/api/local-danmu/%E0%A4%A', { env });
+  assert.strictEqual(res.status, 404);
+  assert.strictEqual(res.json.success, false);
+  assert.strictEqual(res.json.errorMessage, '资源不存在');
 });
 
 // ============================================================================
@@ -1330,6 +1677,28 @@ test('远程映射表：本机规则优先，禁用或切换地址后清理旧�
   await ensureRemoteTitleMapping();
   assert.strictEqual(Globals.resolveTitleMapping('远程剧X'), null);
   assert.strictEqual(Globals.resolveTitleMapping('本地剧A'), '本地映射A');
+});
+
+test('剧名映射：精确键优先，尾部年份作为兜底', () => {
+  try {
+    Globals.init({
+      TITLE_MAPPING_TABLE: [
+        '某剧(2020)->精确年份结果',
+        '某剧->无年份结果',
+        '变形金刚3：月黑之时->变形金刚3',
+        '方括号剧->方括号结果'
+      ].join(';')
+    });
+
+    assert.strictEqual(Globals.resolveTitleMapping('某剧(2020)'), '精确年份结果');
+    assert.strictEqual(Globals.resolveTitleMapping('某剧(2019)'), '无年份结果');
+    assert.strictEqual(Globals.resolveTitleMapping('某剧（2019）'), '无年份结果');
+    assert.strictEqual(Globals.resolveTitleMapping('变形金刚3：月黑之时(2011)'), '变形金刚3');
+    assert.strictEqual(Globals.resolveTitleMapping('方括号剧【2019】'), '方括号结果');
+    assert.strictEqual(Globals.resolveTitleMapping('某剧 2020'), null);
+  } finally {
+    Globals.init({});
+  }
 });
 
 test('远程映射表：Node 启动复用磁盘缓存且不发起网络请求', async () => {
@@ -1466,4 +1835,101 @@ test('远程映射表：刷新接口只接受 ADMIN_TOKEN，并返回更新结�
   assert.strictEqual(admin.status, 200);
   assert.strictEqual(admin.json.success, true);
   assert.strictEqual(admin.json.count, 1);
+});
+
+test('远程季集映射表：刷新接口保留路径、只接受 ADMIN_TOKEN，并返回更新结果', async () => {
+  Globals.deployPlatform = 'vercel';
+  const env = {
+    TOKEN: 'user-token-1',
+    ADMIN_TOKEN: 'admin-tok',
+    AUTO_MATCH_MAPPING_TABLE_URL: 'https://maps.example.test/admin-season-refresh.txt',
+  };
+
+  try {
+    const anonymous = await callWorker('http://localhost/api/auto-match-mapping/refresh', { method: 'POST', env });
+    assert.strictEqual(anonymous.status, 401);
+
+    const userToken = await callWorker('http://localhost/user-token-1/api/auto-match-mapping/refresh', {
+      method: 'POST',
+      env,
+    });
+    assert.strictEqual(userToken.status, 401);
+
+    const admin = await withMockFetch(
+      async () => new Response([
+        '永生 S05E02->永生 S01E58',
+        '一念永恒 S01E53->一念永恒 S02E01',
+      ].join('\n'), {
+        status: 200,
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+      }),
+      () => callWorker('http://localhost/admin-tok/api/auto-match-mapping/refresh', { method: 'POST', env }),
+    );
+    assert.strictEqual(admin.status, 200);
+    assert.strictEqual(admin.json.success, true);
+    assert.strictEqual(admin.json.count, 2);
+
+    const unconfigured = await callWorker('http://localhost/admin-tok/api/auto-match-mapping/refresh', {
+      method: 'POST',
+      env: { ADMIN_TOKEN: 'admin-tok' },
+    });
+    assert.strictEqual(unconfigured.status, 400);
+    assert.match(unconfigured.json.errorMessage, /未配置 AUTO_MATCH_MAPPING_TABLE_URL/);
+  } finally {
+    resetRemoteAutoMatchMappingForTests();
+  }
+});
+
+test('限流拦截在详情中留下 skip 步骤与原因', async () => {
+  Globals.init({ TOKEN: '87654321', RATE_LIMIT_MAX_REQUESTS: '1', COMMENT_CACHE_MINUTES: '0' });
+  const env = { TOKEN: '87654321', RATE_LIMIT_MAX_REQUESTS: '1', COMMENT_CACHE_MINUTES: '0' };
+  const ip = '1.2.3.4';
+  const request = () => new Request('http://localhost/87654321/api/v2/comment/10001', {
+    headers: { authorization: '87654321' },
+  });
+
+  await handleRequestWithTrace(request(), env, 'node', ip);
+  const limited = await handleRequestWithTrace(request(), env, 'node', ip);
+  assert.equal(limited.status, 429);
+
+  const step = getTraceRecords().at(-1).steps.find(item => item.name === '弹幕·限流拦截');
+  assert.ok(step, '缺少限流拦截步骤');
+  assert.equal(step.status, 'skip');
+  assert.match(step.reason, /超过限流阈值（1 分钟内 1\/1 次）/);
+  assert.equal(step.inputs.限制次数, 1);
+});
+
+test('请求记录回填响应状态码', async () => {
+  Globals.init({ TOKEN: '87654321', ADMIN_TOKEN: 'admin-tok', SOURCE_ORDER: 'local' });
+  const env = { TOKEN: '87654321', ADMIN_TOKEN: 'admin-tok', SOURCE_ORDER: 'local' };
+  Globals.reqRecords = [];
+  await handleRequestWithTrace(
+    new Request('http://localhost/87654321/api/v2/favorite/remove', {
+      method: 'POST',
+      headers: { authorization: 'admin-tok', 'content-type': 'application/json' },
+      body: '{}',
+    }),
+    env, 'node', '1.1.1.1',
+  );
+  assert.equal(Globals.reqRecords.at(-1).statusCode, 400);
+});
+
+test('Cloudflare returns the response while waitUntil owns AI verification', async t => {
+  const task = Promise.withResolvers();
+  const background = [];
+  t.mock.method(AIClient.prototype, 'verify', () => task.promise);
+  t.after(() => task.resolve({ ok: false }));
+
+  const response = await worker.fetch(new Request('http://localhost/'), {
+    AI_BASE_URL: 'https://ai-waituntil.example/v1',
+    AI_API_KEY: 'waituntil-fixture',
+    AI_MODEL: 'waituntil-fixture',
+    LOG_LEVEL: 'error',
+    USE_BANGUMI_DATA: 'false',
+  }, { waitUntil: promise => background.push(promise) });
+
+  assert.equal(response.status, 200);
+  assert.ok(background.length >= 1);
+  task.resolve({ ok: true });
+  await Promise.all(background);
 });

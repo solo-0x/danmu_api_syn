@@ -4,12 +4,19 @@ import { HandlerFactory } from '../configs/handlers/handler-factory.js';
 import { globals } from '../configs/globals.js';
 import { syncBangumiDataLifecycleOnConfigChange } from '../utils/bangumi-data-util.js';
 import { syncRemoteTitleMappingConfig } from '../utils/remote-title-mapping-util.js';
+import { syncRemoteAutoMatchMappingConfig } from '../utils/auto-match-mapping-url-util.js';
 import AIClient from '../utils/ai-util.js';
 import { verifyNipaplayAccount } from '../utils/nipaplay-util.js';
 
 function syncIntegrationsAfterEnvChange(key, deployPlatform) {
   if (key === 'USE_BANGUMI_DATA') syncBangumiDataLifecycleOnConfigChange(deployPlatform);
   if (key === 'TITLE_MAPPING_TABLE_URL') syncRemoteTitleMappingConfig();
+  if (key === 'AUTO_MATCH_MAPPING_TABLE_URL') syncRemoteAutoMatchMappingConfig();
+}
+
+// 环境变量名仅接受字母/数字/下划线且不以数字开头；名称中的换行会把 .env 拆出任意额外行
+function isValidEnvKey(key) {
+  return typeof key === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key);
 }
 
 /**
@@ -18,9 +25,12 @@ function syncIntegrationsAfterEnvChange(key, deployPlatform) {
 export async function handleSetEnv(request) {
   try {
     const { key, value } = await request.json();
-    
+
     if (!key) {
       return jsonResponse({ success: false, message: '缺少环境变量名称' }, 400);
+    }
+    if (!isValidEnvKey(key)) {
+      return jsonResponse({ success: false, message: '环境变量名称只能包含字母、数字、下划线，且不以数字开头' }, 400);
     }
 
     // 获取当前部署平台
@@ -51,9 +61,12 @@ export async function handleSetEnv(request) {
 export async function handleAddEnv(request) {
   try {
     const { key, value } = await request.json();
-    
+
     if (!key) {
       return jsonResponse({ success: false, message: '缺少环境变量名称' }, 400);
+    }
+    if (!isValidEnvKey(key)) {
+      return jsonResponse({ success: false, message: '环境变量名称只能包含字母、数字、下划线，且不以数字开头' }, 400);
     }
 
     // 获取当前部署平台
@@ -84,9 +97,12 @@ export async function handleAddEnv(request) {
 export async function handleDelEnv(request) {
   try {
     const { key } = await request.json();
-    
+
     if (!key) {
       return jsonResponse({ success: false, message: '缺少环境变量名称' }, 400);
+    }
+    if (!isValidEnvKey(key)) {
+      return jsonResponse({ success: false, message: '环境变量名称只能包含字母、数字、下划线，且不以数字开头' }, 400);
     }
 
     // 获取当前部署平台
