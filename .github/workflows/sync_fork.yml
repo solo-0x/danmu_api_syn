@@ -61,6 +61,8 @@ jobs:
           fi
 
           # GITHUB_TOKEN 无权更新工作流，恢复本仓库工作流并移除上游新增工作流。
+          git rm -rf --ignore-unmatch -- .github/workflows
+          rm -rf .github/workflows
           git restore --source=HEAD --staged --worktree -- .github/workflows
           git diff --cached --exit-code -- .github/workflows
           git commit -m "chore: sync upstream while preserving local workflows"
